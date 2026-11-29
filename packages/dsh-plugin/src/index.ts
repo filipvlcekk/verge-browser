@@ -5,7 +5,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import Schema from '@deepseek-ai/schemastery';
 import { mountSessionMcp } from '@deepseek-ai/dsh-experimental-browser-use-runtime/mcp';
 import { connectionConfig, type ConnectionConfig } from './config.js';
-import { SESSION_PREFIX, SESSION_SOCKET, SessionProxy } from './session.js';
+import { SESSION_PREFIX, SESSION_SOCKET, SessionProxy, type HostConnection } from './session.js';
 
 export const name = 'verge-browser';
 export const inject = ['browserUse', 'agents', 'tools', 'systemPrompt', 'workingDirectory'];
@@ -42,9 +42,13 @@ export function apply(ctx: Context, input: ConnectionConfig): void {
   // The sidebar frame loads the live session through the Web host, so the page, its assets and
   // its WebSocket stay same-origin with DSH. Headless and desktop compositions own no HTTP
   // server, so these routes follow the service instead of requiring it.
-  const proxy = new SessionProxy(config);
-  const host = ctx as unknown as { inject(names: string[], run: (scope: { webServer: WebServer }) => void): void };
-  host.inject(['webServer'], scope => {
+  // The Web host applies no auth to plugin routes, so they also wait for Connection, whose check
+  // admits only the signed-in DSH browser on its own origin; without it no route is registered.
+  const host = ctx as unknown as {
+    inject(names: string[], run: (scope: { webServer: WebServer; connection: HostConnection }) => void): void;
+  };
+  host.inject(['webServer', 'connection'], scope => {
+    const proxy = new SessionProxy(config, scope.connection);
     ctx.effect(() => scope.webServer.register({
       kind: 'prefix',
       path: SESSION_PREFIX,

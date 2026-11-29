@@ -213,6 +213,8 @@ The tab shows the same browser window that a person sees in Xpra or noVNC, and i
 The tab needs no second login.
 The Host fetches a reusable session ticket with `handoffTtlSec` as its lifetime, then proxies the session page, its assets, and its WebSocket through the DSH origin.
 The browser receives neither the admin token nor the Verge session cookie, and no third-party cookie is involved.
+The session routes admit only requests that the DSH Web login admits: the signed-in DSH page on its own origin. Other sites, and callers without the DSH login, get 401 or 403 and never reach Verge.
+Only the request headers the session needs are forwarded to Verge; DSH cookies and `Authorization` stay on the DSH host.
 Press **Reconnect** to drop the frame and request a fresh ticket.
 
 | Limit | Behavior |

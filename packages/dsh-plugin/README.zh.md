@@ -216,6 +216,8 @@ Web profile 下，插件还会在右侧栏增加一个 **Verge 浏览器** 页�
 页签不需要二次登录。
 DSH 主机用 `handoffTtlSec` 作为有效期申请可复用会话票据，再把会话页面、静态资源和 WebSocket 通过 DSH 自己的源转发。
 浏览器拿不到管理端 token，也拿不到 Verge 会话 Cookie，同时不涉及第三方 Cookie。
+会话路由只接受 DSH Web 登录认可的请求，即 DSH 自己源上的已登录页面。其他网站和没有 DSH 登录的调用方会收到 401 或 403，请求不会到达 Verge。
+转发给 Verge 的只有会话需要的请求头；DSH 的 Cookie 和 `Authorization` 留在 DSH 主机。
 点 **重新连接** 会丢弃当前画面并申请新的票据。
 
 | 限制 | 行为 |

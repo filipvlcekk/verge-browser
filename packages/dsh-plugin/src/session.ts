@@ -1,4 +1,4 @@
-import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
+import { request as httpRequest, STATUS_CODES, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import type { Duplex } from 'node:stream';
 import { VergeClient } from '../../node/src/client.js';
@@ -9,7 +9,14 @@ export const SESSION_PREFIX = '/verge-browser/session';
 /** The Xpra client opens its WebSocket on the page path, which the Web host matches exactly. */
 export const SESSION_SOCKET = `${SESSION_PREFIX}/`;
 
-const HOP_HEADERS = new Set(['host', 'connection', 'cookie', 'upgrade', 'keep-alive', 'proxy-authorization', 'te', 'trailer']);
+/** Request headers the session page and its WebSocket need; DSH credentials and cookies stay on this side. */
+const FORWARD_HEADERS = [
+  'accept', 'accept-encoding', 'accept-language', 'cache-control', 'content-length', 'content-type',
+  'if-modified-since', 'if-none-match', 'range', 'user-agent',
+  'sec-websocket-extensions', 'sec-websocket-key', 'sec-websocket-protocol', 'sec-websocket-version',
+];
+/** The session runs on the DSH origin, so only DSH may frame it. */
+const FRAME_POLICY = "frame-ancestors 'self'";
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
 interface Session {
@@ -18,18 +25,30 @@ interface Session {
   path: string;
 }
 
+/** The DSH Host's request check (`ctx.connection`): Host/Origin fence plus the signed DSH browser login. */
+export interface HostConnection {
+  requestRejection(request: Pick<IncomingMessage, 'headers'>): 401 | 403 | undefined;
+}
+
 /**
  * Proxy the live Verge session through the DSH host.
  * The browser then talks only to this origin: the Verge session cookie and the
  * admin token never reach it, and no third-party cookie is involved.
+ * Only requests the DSH host admits (signed-in, same-origin) reach Verge.
  */
 export class SessionProxy {
   private session?: Session;
+  private pending?: Promise<Session>;
 
-  constructor(private readonly config: ConnectionConfig) {}
+  constructor(private readonly config: ConnectionConfig, private readonly connection: HostConnection) {}
 
-  private async open(): Promise<Session> {
-    if (this.session) return this.session;
+  /** Concurrent requests share one ticket exchange. */
+  private open(): Promise<Session> {
+    if (this.session) return Promise.resolve(this.session);
+    return this.pending ??= this.create().finally(() => { this.pending = undefined; });
+  }
+
+  private async create(): Promise<Session> {
     const api = new VergeClient({
       baseUrl: this.config.baseUrl,
       token: this.config.token,
@@ -53,12 +72,13 @@ export class SessionProxy {
     return this.session;
   }
 
-  private expire(): void { this.session = undefined; }
+  /** Drop a rejected session unless a concurrent request already replaced it. */
+  private expire(stale: Session): void { if (this.session === stale) this.session = undefined; }
 
   private send(path: string, method: string, headers: IncomingMessage['headers'], cookie: string, upgrade = false) {
     const base = new URL(this.config.baseUrl);
-    const outgoing = { ...headers };
-    for (const name of HOP_HEADERS) delete outgoing[name];
+    const outgoing: OutgoingHttpHeaders = {};
+    for (const name of FORWARD_HEADERS) if (headers[name] !== undefined) outgoing[name] = headers[name];
     if (upgrade) {
       outgoing.connection = 'Upgrade';
       outgoing.upgrade = headers.upgrade ?? 'websocket';
@@ -73,12 +93,13 @@ export class SessionProxy {
     });
   }
 
-  /** Copy one upstream response to the browser without its Verge cookie or its inline policy. */
+  /** Copy one upstream response to the browser without its Verge cookie, keeping Verge's policy and adding the frame limit. */
   private relay(response: IncomingMessage, res: ServerResponse): void {
-    const headers = { ...response.headers };
+    const headers: OutgoingHttpHeaders = { ...response.headers };
     delete headers['set-cookie'];
-    delete headers['content-security-policy'];
-    delete headers['content-security-policy-report-only'];
+    const policy = response.headers['content-security-policy'];
+    // A comma separates policies; the browser enforces each of them.
+    headers['content-security-policy'] = policy ? `${policy}, ${FRAME_POLICY}` : FRAME_POLICY;
     res.writeHead(response.statusCode ?? 502, headers);
     response.pipe(res);
   }
@@ -118,14 +139,20 @@ export class SessionProxy {
     }
     if (response.statusCode === 401 && refresh) {
       response.resume();
-      this.expire();
+      this.expire(session);
       return this.entry(await this.open(), headers, res, false);
     }
     this.relay(response, res);
   }
 
   /** Serve one proxied request; a rejected cookie is replaced once before giving up. */
-  http(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  async http(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const rejection = this.connection.requestRejection(req);
+    if (rejection) {
+      res.writeHead(rejection, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(`${STATUS_CODES[rejection]}\n`);
+      return;
+    }
     const suffix = (req.url ?? SESSION_PREFIX).slice(SESSION_PREFIX.length) || '/';
     return this.forward(req, res, suffix, true);
   }
@@ -143,7 +170,7 @@ export class SessionProxy {
       upstream.on('response', async response => {
         if (response.statusCode === 401 && refresh && (method === 'GET' || method === 'HEAD')) {
           response.resume();
-          this.expire();
+          this.expire(session);
           await this.forward(req, res, suffix, false).catch(error => this.fail(res, error));
           return;
         }
@@ -158,6 +185,12 @@ export class SessionProxy {
 
   /** Relay the Xpra WebSocket to Verge over one upstream upgrade. */
   async upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
+    // Browsers do not apply the same-origin policy to WebSocket handshakes, so this check is the only gate.
+    const rejection = this.connection.requestRejection(req);
+    if (rejection) {
+      socket.end(`HTTP/1.1 ${rejection} ${STATUS_CODES[rejection]}\r\nconnection: close\r\n\r\n`);
+      return;
+    }
     try {
       const session = await this.open();
       const upstream = this.send(`${session.path}/?ticket=${encodeURIComponent(session.ticket)}`, 'GET', req.headers, session.cookie, true);
@@ -178,7 +211,7 @@ export class SessionProxy {
       });
       upstream.on('response', response => {
         // The ticket or cookie expired while the page stayed open; the client reconnects later.
-        this.expire();
+        this.expire(session);
         socket.end(`HTTP/1.1 ${response.statusCode} ${response.statusMessage}\r\nconnection: close\r\n\r\n`);
       });
       upstream.on('error', () => socket.destroy());
