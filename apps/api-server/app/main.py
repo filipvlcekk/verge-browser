@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 import asyncio
 import logging
+import re
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -25,6 +26,20 @@ from app.services.lifecycle import lifecycle_service
 from app.models.sandbox import BrowserEngine, SandboxStatus, utcnow
 
 logger = logging.getLogger(__name__)
+_TICKET_IN_URL = re.compile(r"(ticket=)[^&\s\"]+")
+
+
+class _RedactTicketsFilter(logging.Filter):
+    """Session and CDP URLs carry bearer tickets in the query string; keep them out of access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(_TICKET_IN_URL.sub(r"\1[redacted]", arg) if isinstance(arg, str) else arg for arg in record.args)
+        return True
+
+
+for _name in ("uvicorn.access", "uvicorn.error"):
+    logging.getLogger(_name).addFilter(_RedactTicketsFilter())
 
 
 def _error_response(status_code: int, message: str) -> JSONResponse:
@@ -58,16 +73,25 @@ def _reconcile_runtime_state() -> None:
             continue
 
         sandbox.container_id = container.container_id
-        sandbox.runtime.host = docker_adapter.inspect_container_ip(container.container_id) or "127.0.0.1"
-        sandbox.status = SandboxStatus.STARTING if sandbox.browser_engine != BrowserEngine.CHROMIUM else SandboxStatus.RUNNING
-        sandbox.metadata.pop("runtime_error", None)
+        host = docker_adapter.inspect_container_ip(container.container_id)
+        if host is None:
+            # Never fall back to loopback: that would point session/CDP proxying at the API container itself.
+            sandbox.status = SandboxStatus.DEGRADED
+            sandbox.metadata["runtime_error"] = "could not resolve the sandbox container address; restart the browser"
+        else:
+            sandbox.runtime.host = host
+            sandbox.status = SandboxStatus.STARTING
+            sandbox.metadata.pop("runtime_error", None)
         registry.put(sandbox)
 
 
 async def _ticket_prune_loop() -> None:
     while True:
         await asyncio.sleep(120)
-        ticket_store.prune()
+        try:
+            ticket_store.prune()
+        except Exception:
+            logger.exception("ticket prune failed")
 
 
 def _check_container_health() -> None:
@@ -90,7 +114,10 @@ def _check_container_health() -> None:
 async def _container_health_loop() -> None:
     while True:
         await asyncio.sleep(120)
-        _check_container_health()
+        try:
+            await asyncio.to_thread(_check_container_health)  # docker CLI calls must not block the event loop
+        except Exception:
+            logger.exception("container health check failed")
 
 
 @asynccontextmanager
@@ -115,7 +142,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     )
     _reconcile_runtime_state()
     for sandbox in registry.all():
-        if sandbox.browser_engine != BrowserEngine.CHROMIUM and sandbox.status == SandboxStatus.STARTING:
+        if sandbox.status == SandboxStatus.STARTING:
             lifecycle_service._schedule_readiness_probe(sandbox.id, timeout_sec=settings.sandbox_start_timeout_sec)
     prune_task = asyncio.create_task(_ticket_prune_loop())
     health_task = asyncio.create_task(_container_health_loop())
@@ -178,7 +205,8 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(_, exc: Exception) -> JSONResponse:
-        return _error_response(500, f"unexpected server error: {exc}")
+        logger.error("unhandled server error", exc_info=exc)
+        return _error_response(500, "unexpected server error; see API logs")
 
     _configure_admin_routes(app, settings.admin_static_dir)
     app.include_router(health_router)

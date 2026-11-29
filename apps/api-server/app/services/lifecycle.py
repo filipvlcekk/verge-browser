@@ -5,6 +5,7 @@ import logging
 import re
 import secrets
 import shutil
+import subprocess
 
 from fastapi import HTTPException, status
 
@@ -54,11 +55,13 @@ class SandboxLifecycleService:
         status = SandboxStatus.FAILED
         image_name = req.image or (settings.camoufox_runtime_image if req.browser_engine == BrowserEngine.CAMOUFOX else settings.cloak_runtime_image_for_kind(req.kind) if req.browser_engine == BrowserEngine.CLOAKBROWSER else settings.runtime_image_for_kind(req.kind))
         runtime = runtime_endpoint_for_kind(req.kind)
-        if docker_adapter.is_available():
-            if not docker_adapter.image_exists(image_name):
+        # Docker CLI calls block for seconds; keep them off the event loop.
+        if await asyncio.to_thread(docker_adapter.is_available):
+            if not await asyncio.to_thread(docker_adapter.image_exists, image_name):
                 metadata["runtime_error"] = f"runtime image '{image_name}' is not built locally"
             else:
-                create_result = docker_adapter.create_container(
+                create_result = await asyncio.to_thread(
+                    docker_adapter.create_container,
                     sandbox_id=sandbox_id,
                     kind=req.kind,
                     browser_engine=req.browser_engine,
@@ -176,16 +179,16 @@ class SandboxLifecycleService:
             if reason:
                 raise HTTPException(status_code=409, detail=reason)
             if sandbox.container_id:
-                self._remove_runtime(sandbox)
+                await asyncio.to_thread(self._remove_runtime, sandbox)
                 sandbox.container_id = None
         if sandbox.browser_engine == BrowserEngine.CLOAKBROWSER:
             reason = cloak_unavailable_reason(sandbox.kind, image=sandbox.image)
             if reason:
                 raise HTTPException(status_code=409, detail=reason)
             if sandbox.container_id:
-                self._remove_runtime(sandbox)
+                await asyncio.to_thread(self._remove_runtime, sandbox)
                 sandbox.container_id = None
-        if not docker_adapter.is_available():
+        if not await asyncio.to_thread(docker_adapter.is_available):
             sandbox.status = SandboxStatus.FAILED
             sandbox.updated_at = utcnow()
             sandbox.metadata["runtime_error"] = "docker daemon unavailable"
@@ -193,13 +196,14 @@ class SandboxLifecycleService:
             return False
         settings = get_settings()
         image_name = sandbox.image or (settings.camoufox_runtime_image if sandbox.browser_engine == BrowserEngine.CAMOUFOX else settings.cloak_runtime_image_for_kind(sandbox.kind) if sandbox.browser_engine == BrowserEngine.CLOAKBROWSER else settings.runtime_image_for_kind(sandbox.kind))
-        if not docker_adapter.image_exists(image_name):
+        if not await asyncio.to_thread(docker_adapter.image_exists, image_name):
             sandbox.status = SandboxStatus.FAILED
             sandbox.updated_at = utcnow()
             sandbox.metadata["runtime_error"] = f"runtime image '{image_name}' is not built locally"
             registry.put(sandbox)
             return False
-        create_result = docker_adapter.create_container(
+        create_result = await asyncio.to_thread(
+            docker_adapter.create_container,
             sandbox_id=sandbox.id,
             kind=sandbox.kind,
             browser_engine=sandbox.browser_engine,
@@ -258,15 +262,15 @@ class SandboxLifecycleService:
         registry.put(sandbox)
 
         # Check if container still exists, recreate if needed
-        if sandbox.container_id and docker_adapter.container_exists(sandbox.container_id):
+        if sandbox.container_id and await asyncio.to_thread(docker_adapter.container_exists, sandbox.container_id):
             if sandbox.browser_engine == BrowserEngine.CAMOUFOX:
-                self._stop_camoufox(sandbox)
-                ok = docker_adapter.restart_camoufox(sandbox.container_id)
+                await asyncio.to_thread(self._stop_camoufox, sandbox)
+                ok = await asyncio.to_thread(docker_adapter.restart_camoufox, sandbox.container_id)
             elif sandbox.browser_engine == BrowserEngine.CLOAKBROWSER:
-                self._stop_cloak(sandbox)
-                ok = docker_adapter.start_cloak_browser(sandbox.container_id)
+                await asyncio.to_thread(self._stop_cloak, sandbox)
+                ok = await asyncio.to_thread(docker_adapter.start_cloak_browser, sandbox.container_id)
             else:
-                ok = docker_adapter.restart_browser(sandbox.container_id)
+                ok = await asyncio.to_thread(docker_adapter.restart_browser, sandbox.container_id)
             if not ok:
                 sandbox.status = SandboxStatus.DEGRADED
                 sandbox.updated_at = utcnow()
@@ -275,7 +279,7 @@ class SandboxLifecycleService:
                 return False
         else:
             # Container is gone, create a new one
-            if not docker_adapter.is_available():
+            if not await asyncio.to_thread(docker_adapter.is_available):
                 sandbox.status = SandboxStatus.FAILED
                 sandbox.updated_at = utcnow()
                 sandbox.metadata["runtime_error"] = "docker daemon unavailable"
@@ -283,10 +287,11 @@ class SandboxLifecycleService:
                 return False
 
             if sandbox.container_id:
-                self._remove_runtime(sandbox)
+                await asyncio.to_thread(self._remove_runtime, sandbox)
                 sandbox.container_id = None
 
-            create_result = docker_adapter.create_container(
+            create_result = await asyncio.to_thread(
+                docker_adapter.create_container,
                 sandbox_id=sandbox.id,
                 kind=sandbox.kind,
                 browser_engine=sandbox.browser_engine,
@@ -322,19 +327,20 @@ class SandboxLifecycleService:
         deadline = asyncio.get_running_loop().time() + timeout_sec
         while asyncio.get_running_loop().time() < deadline:
             sandbox = registry.get(sandbox_id)
-            if sandbox is None:
+            # A concurrent pause (STOPPED) or delete owns the record now; do not overwrite its state.
+            if sandbox is None or sandbox.status == SandboxStatus.STOPPED:
                 return
-            if sandbox.browser_engine == BrowserEngine.CLOAKBROWSER and self.check_cloak_health(sandbox, starting=True):
+            if sandbox.browser_engine == BrowserEngine.CLOAKBROWSER and await asyncio.to_thread(self.check_cloak_health, sandbox, starting=True):
                 return
             version = await browser_service.browser_version(sandbox)
             try:
-                window = browser_service.get_viewport(sandbox)
+                window = await asyncio.to_thread(browser_service.get_viewport, sandbox)
             except Exception:
                 window = {"window_viewport": {"width": 0}}
             if (version.get("webSocketDebuggerUrl") or version.get("camoufox_ready")) and window["window_viewport"]["width"] > 0:
-                if await self._session_ready(sandbox) and self._display_ready(sandbox):
+                if await self._session_ready(sandbox) and await asyncio.to_thread(self._display_ready, sandbox):
                     if sandbox.browser_engine == BrowserEngine.CLOAKBROWSER:
-                        diagnostic = docker_adapter.cloak_control(sandbox.container_id, "status")
+                        diagnostic = await asyncio.to_thread(docker_adapter.cloak_control, sandbox.container_id, "status")
                         if diagnostic.get("error") or diagnostic.get("process_state") != "RUNNING":
                             await asyncio.sleep(1)
                             continue
@@ -350,14 +356,14 @@ class SandboxLifecycleService:
                     return
             await asyncio.sleep(1)
         sandbox = registry.get(sandbox_id)
-        if sandbox is not None:
+        if sandbox is not None and sandbox.status != SandboxStatus.STOPPED:
             sandbox.status = SandboxStatus.DEGRADED
             sandbox.metadata["runtime_error"] = "sandbox readiness timed out"
             sandbox.metadata["display"] = sandbox.runtime.display
             sandbox.metadata.pop(self.display_error_key, None)
             sandbox.metadata.pop(self.session_error_key, None)
             sandbox.metadata.pop("xpra_error", None)
-            if not self._display_ready(sandbox):
+            if not await asyncio.to_thread(self._display_ready, sandbox):
                 sandbox.metadata[self.display_error_key] = "display unavailable"
             elif not await self._session_ready(sandbox):
                 sandbox.metadata[self.session_error_key] = "session service unavailable"
@@ -457,20 +463,29 @@ class SandboxLifecycleService:
     def _cancel_readiness_task(self, sandbox_id: str) -> None:
         task = self._readiness_tasks.pop(sandbox_id, None)
         if task is not None and not task.done():
-            task.cancel()
+            # pause()/destroy() run in a worker thread; Task.cancel is only safe on the task's own loop.
+            task.get_loop().call_soon_threadsafe(task.cancel)
 
     def _display_ready(self, sandbox: SandboxRecord) -> bool:
         if not sandbox.container_id:
             return False
+        try:
+            return self._display_probe(sandbox)
+        except subprocess.TimeoutExpired:
+            return False
+
+    def _display_probe(self, sandbox: SandboxRecord) -> bool:
         if sandbox.kind == SandboxKind.XPRA:
             proc = docker_adapter.exec_shell(
                 sandbox.container_id,
                 f'export DISPLAY="{sandbox.runtime.display}"; xdpyinfo -display "{sandbox.runtime.display}" >/dev/null 2>&1 && xpra info --display="{sandbox.runtime.display}" >/dev/null 2>&1',
+                timeout=10,
             )
             return proc.returncode == 0
         proc = docker_adapter.exec_shell(
             sandbox.container_id,
             f'export DISPLAY="{sandbox.runtime.display}"; xdpyinfo -display "{sandbox.runtime.display}" >/dev/null 2>&1',
+            timeout=10,
         )
         return proc.returncode == 0
 

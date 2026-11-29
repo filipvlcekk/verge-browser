@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -8,6 +9,7 @@ from app.schemas.common import ApiEnvelope, ok
 from app.schemas.sandbox import ActiveWindowInfo, BrowserRuntimeInfo, BrowserViewportRect, CreateSandboxRequest, RestartBrowserRequest, SandboxResponse, UpdateSandboxRequest, ViewportInfo
 from app.services.browser import browser_service
 from app.services.lifecycle import lifecycle_service
+from app.routes.session import drop_sandbox_sessions
 from app.services.registry import registry
 
 router = APIRouter(prefix="/sandbox", tags=["sandboxes"], dependencies=[Depends(get_current_subject)])
@@ -40,9 +42,9 @@ def _to_response(request: Request, sandbox, subject: str) -> SandboxResponse:
 
 async def _enrich_response(request: Request, sandbox, subject: str) -> SandboxResponse:
     if sandbox.browser_engine == BrowserEngine.CLOAKBROWSER and sandbox.container_id and sandbox.status == SandboxStatus.RUNNING:
-        lifecycle_service.check_cloak_health(sandbox)
+        await asyncio.to_thread(lifecycle_service.check_cloak_health, sandbox)
     if sandbox.browser_engine == BrowserEngine.CAMOUFOX and sandbox.container_id and sandbox.status == SandboxStatus.RUNNING:
-        lifecycle_service.check_camoufox_health(sandbox)
+        await asyncio.to_thread(lifecycle_service.check_camoufox_health, sandbox)
     response = _to_response(request, sandbox, subject)
     should_probe_browser = sandbox.container_id is not None and sandbox.status in {
         SandboxStatus.STARTING,
@@ -60,7 +62,7 @@ async def _enrich_response(request: Request, sandbox, subject: str) -> SandboxRe
     response.browser.protocol_version = version.get("Protocol-Version")
     response.browser.web_socket_debugger_url_present = bool(version.get("webSocketDebuggerUrl"))
     try:
-        viewport = browser_service.get_viewport(sandbox)
+        viewport = await asyncio.to_thread(browser_service.get_viewport, sandbox)
     except Exception:
         logger.info("viewport probe not ready for sandbox %s", sandbox.id)
         return response
@@ -109,7 +111,10 @@ async def update_sandbox(
 
 @router.delete("/{sandbox_id}", response_model=ApiEnvelope[dict[str, bool]])
 async def delete_sandbox(sandbox_id: str) -> ApiEnvelope[dict[str, bool]]:
-    deleted = lifecycle_service.destroy(sandbox_id)
+    target = registry.get(sandbox_id) or registry.get_by_alias(sandbox_id)
+    deleted = await asyncio.to_thread(lifecycle_service.destroy, sandbox_id)
+    if deleted and target is not None:
+        drop_sandbox_sessions(target.id)
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"sandbox '{sandbox_id}' was not found; confirm the sandbox id or alias before deleting")
     return ok({"ok": True}, message="sandbox deleted")
@@ -117,7 +122,10 @@ async def delete_sandbox(sandbox_id: str) -> ApiEnvelope[dict[str, bool]]:
 
 @router.post("/{sandbox_id}/pause", response_model=ApiEnvelope[dict[str, bool]])
 async def pause_sandbox(sandbox_id: str) -> ApiEnvelope[dict[str, bool]]:
-    paused = lifecycle_service.pause(sandbox_id)
+    target = registry.get(sandbox_id) or registry.get_by_alias(sandbox_id)
+    paused = await asyncio.to_thread(lifecycle_service.pause, sandbox_id)
+    if paused and target is not None:
+        drop_sandbox_sessions(target.id)
     if not paused:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"sandbox '{sandbox_id}' was not found; confirm the sandbox id or alias before pausing")
     return ok({"ok": True}, message="sandbox paused")

@@ -208,7 +208,9 @@ class DockerAdapter:
             )
         cmd.append(image_name)
         try:
-            proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+            proc = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            return ContainerCreateResult(container_id=None, host="127.0.0.1", error="docker run timed out")
         except FileNotFoundError:
             return ContainerCreateResult(
                 container_id=None,
@@ -224,9 +226,11 @@ class DockerAdapter:
             )
         container_id = proc.stdout.strip()
         host = self.inspect_container_ip(container_id)
-        return ContainerCreateResult(
-            container_id=container_id, host=host or "127.0.0.1"
-        )
+        if host is None:
+            # Never fall back to loopback: proxies would then target the API container itself.
+            self.remove_container(container_id)
+            return ContainerCreateResult(container_id=None, host="127.0.0.1", error="could not resolve the sandbox container address")
+        return ContainerCreateResult(container_id=container_id, host=host)
 
     def inspect_container_ip(self, container_id: str) -> str | None:
         try:
@@ -235,8 +239,9 @@ class DockerAdapter:
                 check=True,
                 capture_output=True,
                 text=True,
+                timeout=10,
             )
-        except (FileNotFoundError, subprocess.CalledProcessError):
+        except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
             return None
         data = json.loads(proc.stdout)
         networks = data[0].get("NetworkSettings", {}).get("Networks", {})
@@ -338,8 +343,9 @@ class DockerAdapter:
                 check=False,
                 capture_output=True,
                 text=True,
+                timeout=10,
             )
-        except FileNotFoundError:
+        except (FileNotFoundError, subprocess.TimeoutExpired):
             return False
         return proc.returncode == 0 and proc.stdout.strip() == "true"
 

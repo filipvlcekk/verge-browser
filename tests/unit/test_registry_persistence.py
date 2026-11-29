@@ -168,7 +168,7 @@ def test_app_startup_reconciles_running_runtime_container(tmp_path: Path, monkey
 
     assert response.status_code == 200
     payload = body(response)
-    assert payload["status"] == "RUNNING"
+    assert payload["status"] == "STARTING"  # readiness is re-probed after restart, never assumed
     assert payload["container_id"] == "cid-running"
     assert "runtime_error" not in payload["metadata"]
 
