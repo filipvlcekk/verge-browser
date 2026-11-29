@@ -348,10 +348,14 @@ type AccessTicketMode = 'one_time' | 'reusable' | 'permanent';
 | Option | Description |
 |--------|-------------|
 | `--base-url <url>` | API base URL |
-| `--token <token>` | API bearer token |
+| `--token-file <path>` | Read the API bearer token from a file |
+| `--token <token>` | API bearer token. Deprecated: other local users can read it from the process list, and it lands in shell history. Prints a warning. |
 | `--json` | Output JSON format |
 | `--help` | Show help |
 | `--version` | Show version |
+
+Set the token with `VERGE_BROWSER_TOKEN`, the preferred way, or with `--token-file`.
+Avoid `--token` outside throwaway local development.
 
 ### Commands
 

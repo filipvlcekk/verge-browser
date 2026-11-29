@@ -276,7 +276,7 @@ export class VergeClient {
     this.baseUrl = (options.baseUrl ?? process.env.VERGE_BROWSER_URL ?? 'http://127.0.0.1:8000').replace(/\/$/, '');
     const token = options.token ?? process.env.VERGE_BROWSER_TOKEN;
     if (!token) {
-      throw new VergeConfigError('missing token; set VERGE_BROWSER_TOKEN or pass --token');
+      throw new VergeConfigError('missing token; set VERGE_BROWSER_TOKEN or pass --token-file');
     }
     this.token = token;
     this.fetchImpl = options.fetchImpl ?? fetch;

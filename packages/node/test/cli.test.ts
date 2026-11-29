@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -290,4 +290,48 @@ test('Camoufox command failure is nonzero and never retried', async () => {
   assert.notEqual(exitCode, 0);
   assert.equal(calls, 1);
   assert.match(io.err.join(''), /stale ref/);
+});
+
+function tokenProbe(seen: (string | null)[]) {
+  return (options: ConstructorParameters<typeof VergeClient>[0] = {}) => new VergeClient({
+    ...options, fetchImpl: async (_input, init) => {
+      seen.push(new Headers(init?.headers).get('authorization'));
+      return createJsonResponse(200, envelope([]));
+    },
+  });
+}
+
+test('--token-file supplies the token without a warning', async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'verge-cli-token-'));
+  try {
+    const tokenFile = join(tempDir, 'token');
+    await writeFile(tokenFile, 'from-file\n');
+    const io = createIo();
+    const seen: (string | null)[] = [];
+    const exitCode = await runCli({ argv: ['sandbox', 'list', '--token-file', tokenFile, '--json'], io, clientFactory: tokenProbe(seen) });
+    assert.equal(exitCode, 0);
+    assert.deepEqual(seen, ['Bearer from-file']);
+    assert.deepEqual(io.err, []);
+
+    const missing = createIo();
+    assert.equal(await runCli({ argv: ['sandbox', 'list', '--token-file', join(tempDir, 'absent')], io: missing, clientFactory: tokenProbe(seen) }), 2);
+    assert.match(missing.err.join('\n'), /--token-file/);
+    assert.equal(seen.length, 1, 'no request without a readable token');
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('--token still works but warns on stderr, and cannot be combined with --token-file', async () => {
+  const io = createIo();
+  const seen: (string | null)[] = [];
+  assert.equal(await runCli({ argv: ['sandbox', 'list', '--token', 'from-argv', '--json'], io, clientFactory: tokenProbe(seen) }), 0);
+  assert.deepEqual(seen, ['Bearer from-argv']);
+  assert.match(io.err.join('\n'), /warning: --token .*VERGE_BROWSER_TOKEN/);
+  assert(!io.err.join('\n').includes('from-argv'));
+
+  const both = createIo();
+  assert.equal(await runCli({ argv: ['sandbox', 'list', '--token', 'a', '--token-file', 'b'], io: both, clientFactory: tokenProbe(seen) }), 2);
+  assert.match(both.err.join('\n'), /either --token or --token-file/);
+  assert.equal(seen.length, 1);
 });
