@@ -30,6 +30,7 @@ const FALLBACK_VERSION = "0.0.0";
 interface GlobalOptions {
   baseUrl?: string;
   token?: string;
+  tokenFile?: string;
   json?: boolean;
   help?: boolean;
   version?: boolean;
@@ -84,6 +85,7 @@ interface RunCliOptions {
 const VALUE_OPTIONS = new Map<string, string>([
   ["--base-url", "--base-url <url>"],
   ["--token", "--token <token>"],
+  ["--token-file", "--token-file <path>"],
   ["--metadata", "--metadata <json>"],
   ["--input", "--input <file>"],
   ["--payload", "--payload <json>"],
@@ -185,7 +187,8 @@ function createCli(
 
   cli
     .option("--base-url <url>", "API base URL")
-    .option("--token <token>", "API bearer token")
+    .option("--token <token>", "API bearer token (visible to other local users; prefer VERGE_BROWSER_TOKEN)")
+    .option("--token-file <path>", "Read the API bearer token from a file")
     .option("--json", "Emit JSON output");
 
   cli
@@ -432,6 +435,28 @@ async function loadBrowserActionsPayload(
   );
 }
 
+/** Read --token-file into options.token, and warn that --token leaks through ps and shell history. */
+async function resolveToken(options: GlobalOptions, io: CliIo): Promise<void> {
+  if (options.token && options.tokenFile) {
+    throw new VergeConfigError("pass either --token or --token-file, not both");
+  }
+  if (options.token) {
+    io.stderr.error(
+      "warning: --token exposes the token to other local users and shell history; set VERGE_BROWSER_TOKEN or use --token-file",
+    );
+    return;
+  }
+  if (!options.tokenFile) return;
+  let token: string;
+  try {
+    token = (await readFile(options.tokenFile, "utf8")).trim();
+  } catch {
+    throw new VergeConfigError("option `--token-file` must be a readable file");
+  }
+  if (!token) throw new VergeConfigError("option `--token-file` points to an empty file");
+  options.token = token;
+}
+
 function toClientOptions(options: GlobalOptions): VergeClientOptions {
   return {
     ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
@@ -627,6 +652,7 @@ export async function runCli({
       positionalArgs.push(undefined);
     }
 
+    await resolveToken(options, io);
     const result = await action.apply(matched, [...positionalArgs, options]);
     emitResult(result, Boolean(options.json), io);
     return EXIT_OK;
