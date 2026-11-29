@@ -8,10 +8,14 @@ services:
     environment:
       VERGE_SANDBOX_BASE_DIR: ${PROJECT_ROOT:?set PROJECT_ROOT to the repo absolute path}/.local/sandboxes
       VERGE_SANDBOX_RUNTIME_NETWORK: ${COMPOSE_PROJECT_NAME}_default
+      # Production is the default; local development sets VERGE_ENV=development and may use dev-admin-token.
+      VERGE_ENV: ${VERGE_ENV:-production}
+      VERGE_ADMIN_AUTH_TOKEN: ${VERGE_ADMIN_AUTH_TOKEN:-}
+      VERGE_TICKET_SECRET: ${VERGE_TICKET_SECRET:-}
     command: >
       uvicorn app.main:app --host 0.0.0.0 --port 8000
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ${PROJECT_ROOT:?set PROJECT_ROOT to the repo absolute path}:${PROJECT_ROOT:?set PROJECT_ROOT to the repo absolute path}
       - /var/run/docker.sock:/var/run/docker.sock

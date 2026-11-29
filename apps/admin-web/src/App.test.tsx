@@ -61,8 +61,8 @@ function response(data: unknown, status = 200) {
   };
 }
 
-function renderApp() {
-  return render(
+function renderApp({ login = true } = {}) {
+  const result = render(
     <SWRConfig
       value={{
         provider: () => new Map(),
@@ -73,11 +73,17 @@ function renderApp() {
       <App />
     </SWRConfig>,
   );
+  if (login) {
+    fireEvent.change(screen.getByLabelText("Admin Token"), {
+      target: { value: "test-token" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Open Console" }));
+  }
+  return result;
 }
 
 beforeEach(() => {
   localStorage.clear();
-  localStorage.setItem("verge-browser.admin.token", "test-token");
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string) =>
@@ -547,9 +553,17 @@ describe("sandbox dashboard", () => {
     expect(new Set(paths).size).toBe(statuses.length);
   });
 
+  it("keeps the admin token out of localStorage", async () => {
+    localStorage.setItem("verge-browser.admin.token", "legacy-token");
+    renderApp();
+    await screen.findByRole("button", { name: /research-browser/ });
+    expect(localStorage.getItem("verge-browser.admin.token")).toBeNull();
+    expect(JSON.stringify({ ...localStorage })).not.toContain("test-token");
+  });
+
   it("requires a token and saves a normalized API URL", async () => {
     localStorage.clear();
-    renderApp();
+    renderApp({ login: false });
     expect(
       (screen.getByLabelText("Admin Token") as HTMLInputElement).required,
     ).toBe(true);

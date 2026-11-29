@@ -48,6 +48,14 @@ def _sign(data: bytes) -> str:
     return hmac.new(settings.ticket_secret.encode(), data, hashlib.sha256).hexdigest()
 
 
+def effective_ttl_sec(mode: TicketMode, ttl_sec: int | None) -> int:
+    """'permanent' means the longest allowed lifetime; nothing is valid forever (no revocation list exists)."""
+    settings = get_settings()
+    if mode == "permanent":
+        return settings.ticket_max_ttl_sec
+    return min(ttl_sec or settings.ticket_ttl_sec, settings.ticket_max_ttl_sec)
+
+
 def issue_ticket(
     *,
     sandbox_id: str,
@@ -57,20 +65,17 @@ def issue_ticket(
     ttl_sec: int | None = None,
     mode: TicketMode = "one_time",
 ) -> str:
-    settings = get_settings()
     if mode not in {"one_time", "reusable", "permanent"}:
         raise ValueError(f"unsupported ticket mode: {mode}")
 
-    expires_at: datetime | None = None
-    if mode != "permanent":
-        expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl_sec or settings.ticket_ttl_sec)
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=effective_ttl_sec(mode, ttl_sec))
     payload = {
         "sandbox_id": sandbox_id,
         "sub": subject,
         "type": ticket_type,
         "scope": scope,
         "mode": mode,
-        "exp": int(expires_at.timestamp()) if expires_at else None,
+        "exp": int(expires_at.timestamp()),
         "jti": secrets.token_hex(16),
     }
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
@@ -84,16 +89,18 @@ def verify_ticket(token: str, *, sandbox_id: str, ticket_type: str, scope: str, 
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid ticket") from exc
 
-    expected = _sign(raw)
-    if not hmac.compare_digest(signature, expected):
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str input.
+    if not hmac.compare_digest(signature.encode("utf-8", "replace"), _sign(raw).encode()):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid ticket signature")
 
     payload = json.loads(raw.decode())
     if payload["sandbox_id"] != sandbox_id or payload["type"] != ticket_type or payload["scope"] != scope:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="ticket scope mismatch")
     exp = payload.get("exp")
-    if exp is not None and datetime.now(timezone.utc).timestamp() > exp:
+    # Tickets without exp were "permanent" before lifetimes were capped; refuse them.
+    if exp is None or datetime.now(timezone.utc).timestamp() > exp:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="ticket expired")
     if consume and payload.get("mode", "one_time") == "one_time":
-        ticket_store.consume(payload["jti"], exp if exp is not None else 4102444800)
+        # shortcut: consumed jtis live in process memory, so run a single API worker; move to shared storage to scale out.
+        ticket_store.consume(payload["jti"], exp)
     return payload

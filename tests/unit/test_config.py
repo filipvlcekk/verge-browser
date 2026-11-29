@@ -8,9 +8,17 @@ from app.models.sandbox import SandboxKind
 
 
 def test_development_defaults_allow_local_bootstrap() -> None:
-    settings = Settings()
+    settings = Settings(env="development")
     assert settings.admin_auth_token == "dev-admin-token"
-    assert settings.ticket_secret == "ticket-secret"
+    assert len(settings.ticket_secret) == 64
+    assert settings.ticket_secret != Settings(env="development").ticket_secret
+
+
+def test_default_env_rejects_default_admin_token(monkeypatch) -> None:
+    monkeypatch.delenv("VERGE_ENV", raising=False)
+    with pytest.raises(ValidationError, match="VERGE_ADMIN_AUTH_TOKEN"):
+        Settings()
+    assert Settings(admin_auth_token="x" * 16).env == "production"
 
 
 def test_admin_token_must_be_present() -> None:

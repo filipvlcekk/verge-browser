@@ -33,7 +33,7 @@ pip install -e ".[dev]"
 ### Run the API server
 
 ```bash
-uvicorn app.main:app --app-dir apps/api-server --host 0.0.0.0 --port 8000 --reload
+VERGE_ENV=development uvicorn app.main:app --app-dir apps/api-server --host 0.0.0.0 --port 8000 --reload
 ```
 
 ### Build the runtime image

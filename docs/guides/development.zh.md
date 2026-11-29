@@ -44,7 +44,7 @@ docker build -f docker/runtime-xpra.Dockerfile -t verge-browser-runtime-xpra:lat
 必须保持开发服务器私有。`--host 0.0.0.0` 监听全部网络接口。
 
 ```bash
-uvicorn app.main:app --app-dir apps/api-server --host 0.0.0.0 --port 8000 --reload
+VERGE_ENV=development uvicorn app.main:app --app-dir apps/api-server --host 0.0.0.0 --port 8000 --reload
 ```
 
 API 地址：[http://127.0.0.1:8000](http://127.0.0.1:8000)。

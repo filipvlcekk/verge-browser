@@ -1,9 +1,11 @@
+import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi import HTTPException
 
-from app.auth.tickets import TicketStore, issue_ticket, verify_ticket
+from app.auth.tickets import TicketStore, _sign, issue_ticket, verify_ticket
 
 
 def test_ticket_verify_and_consume() -> None:
@@ -31,7 +33,7 @@ def test_reusable_ticket_can_be_verified_multiple_times() -> None:
     assert second["mode"] == "reusable"
 
 
-def test_permanent_ticket_does_not_expire() -> None:
+def test_permanent_ticket_is_capped_at_max_lifetime() -> None:
     ticket = issue_ticket(
         sandbox_id="sb_1",
         subject="u1",
@@ -43,7 +45,22 @@ def test_permanent_ticket_does_not_expire() -> None:
     payload = verify_ticket(ticket, sandbox_id="sb_1", ticket_type="session", scope="connect", consume=True)
 
     assert payload["mode"] == "permanent"
-    assert payload["exp"] is None
+    assert 86000 < payload["exp"] - time.time() <= 86400
+
+
+def test_ticket_without_expiry_is_rejected() -> None:
+    raw = json.dumps({"sandbox_id": "sb_1", "type": "cdp", "scope": "connect", "mode": "permanent", "exp": None, "jti": "x"},
+                     separators=(",", ":"), sort_keys=True).encode()
+    with pytest.raises(HTTPException) as exc:
+        verify_ticket(f"{raw.hex()}.{_sign(raw)}", sandbox_id="sb_1", ticket_type="cdp", scope="connect")
+    assert exc.value.status_code == 401
+
+
+def test_non_ascii_signature_is_a_clean_401() -> None:
+    ticket = issue_ticket(sandbox_id="sb_1", subject="u1", ticket_type="cdp", scope="connect")
+    with pytest.raises(HTTPException) as exc:
+        verify_ticket(ticket.split(".")[0] + "." + "\u00e9" * 64, sandbox_id="sb_1", ticket_type="cdp", scope="connect")
+    assert exc.value.status_code == 401
 
 
 def test_permanent_ticket_ignores_ttl() -> None:
@@ -59,7 +76,7 @@ def test_permanent_ticket_ignores_ttl() -> None:
     payload = verify_ticket(ticket, sandbox_id="sb_1", ticket_type="session", scope="connect", consume=True)
 
     assert payload["mode"] == "permanent"
-    assert payload["exp"] is None
+    assert 86000 < payload["exp"] - time.time() <= 86400
 
 
 def test_ticket_store_rejects_concurrent_duplicate_consume() -> None:

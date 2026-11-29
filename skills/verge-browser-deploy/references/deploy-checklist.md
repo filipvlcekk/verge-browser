@@ -70,7 +70,7 @@ pnpm --dir apps/admin-web build
 docker build -f docker/runtime-xvfb.Dockerfile -t verge-browser-runtime-xvfb:latest .
 docker build -f docker/runtime-xpra.Dockerfile -t verge-browser-runtime-xpra:latest .
 
-uvicorn app.main:app --app-dir apps/api-server --host 0.0.0.0 --port 8000 --reload
+VERGE_ENV=development uvicorn app.main:app --app-dir apps/api-server --host 0.0.0.0 --port 8000 --reload
 ```
 
 ## API In Docker With Host Docker Socket

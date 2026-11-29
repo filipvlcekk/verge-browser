@@ -265,7 +265,7 @@ def test_cdp_info_returns_ticketed_websocket_url() -> None:
     ticket = parse_qs(parsed.query).get("ticket")
     assert parsed.path == f"/sandbox/{sandbox_id}/cdp/browser"
     assert ticket and ticket[0]
-    assert payload["mode"] == "reusable"
+    assert payload["mode"] == "one_time"
     assert payload["ttl_sec"] == 60
     assert payload["expires_at"] is not None
 

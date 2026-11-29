@@ -117,7 +117,7 @@ class CreateSessionTicketResponse(BaseModel):
 
 
 class CreateCdpTicketRequest(BaseModel):
-    mode: Literal["one_time", "reusable", "permanent"] = "reusable"
+    mode: Literal["one_time", "reusable", "permanent"] = "one_time"
     ttl_sec: int | None = Field(default=None, ge=1, le=86400)
 
 

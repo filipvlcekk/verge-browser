@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -201,7 +202,7 @@ async def test_xvfb_session_entry_redirects_to_novnc(monkeypatch: pytest.MonkeyP
         "verify_ticket",
         lambda *args, **kwargs: {
             "mode": "permanent",
-            "exp": None,
+            "exp": time.time() + 3600,
         },
     )
     sandbox = SandboxRecord(
@@ -227,9 +228,9 @@ async def test_xvfb_session_entry_redirects_to_novnc(monkeypatch: pytest.MonkeyP
     assert response.status_code == 302
     assert response.headers["location"] == "/sandbox/sb_test/session/vnc.html"
     assert "Path=/sandbox/sb_test" in response.headers["set-cookie"]
-    assert "Max-Age" not in response.headers["set-cookie"]
+    assert "Max-Age=" in response.headers["set-cookie"]
     session_id = response.headers["set-cookie"].split("sandbox_session=", 1)[1].split(";", 1)[0]
-    assert session._sessions[session_id]["expires_at"] is None
+    assert session._sessions[session_id]["expires_at"] is not None
     session._sessions.clear()
 
 
@@ -248,17 +249,16 @@ async def test_create_session_ticket_supports_permanent_mode() -> None:
     assert payload is not None
     if isinstance(payload, dict):
         assert payload["mode"] == "permanent"
-        assert payload["ttl_sec"] is None
-        assert payload["expires_at"] is None
+        assert payload["ttl_sec"] == 86400
+        assert payload["expires_at"] is not None
     else:
         assert payload.mode == "permanent"
-        assert payload.ttl_sec is None
-        assert payload.expires_at is None
+        assert payload.ttl_sec == 86400
+        assert payload.expires_at is not None
 
 
 @pytest.mark.asyncio
 async def test_create_session_ticket_supports_custom_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(session, "get_settings", lambda: type("Settings", (), {"ticket_ttl_sec": 60})())
     request = Request({"type": "http", "headers": [], "scheme": "http", "server": ("test", 80), "path": "/"})
 
     response = await session.create_session_ticket(

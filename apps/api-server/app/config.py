@@ -1,3 +1,4 @@
+import secrets
 from functools import lru_cache
 from pathlib import Path
 
@@ -10,7 +11,8 @@ from app.models.sandbox import SandboxKind
 
 class Settings(BaseSettings):
     app_name: str = "verge-browser"
-    env: str = "development"
+    # Fail closed: the dev-token bootstrap only works when VERGE_ENV=development is set explicitly.
+    env: str = "production"
     host: str = "0.0.0.0"
     port: int = 8000
     log_level: str = "info"
@@ -40,8 +42,10 @@ class Settings(BaseSettings):
     sandbox_default_session_path: str = "/"
 
     admin_auth_token: str = "dev-admin-token"
-    ticket_secret: str = "ticket-secret"
+    # Unset means a random per-process key, so tickets cannot be forged offline; they just die on restart.
+    ticket_secret: str = Field(default_factory=lambda: secrets.token_hex(32))
     ticket_ttl_sec: int = 60
+    ticket_max_ttl_sec: int = 86400
     file_upload_limit_bytes: int = 100 * 1024 * 1024
     sandbox_start_timeout_sec: int = 60
 
@@ -69,6 +73,8 @@ class Settings(BaseSettings):
     def validate_secrets(self) -> "Settings":
         if not self.admin_auth_token:
             raise ValueError("VERGE_ADMIN_AUTH_TOKEN must be set")
+        if not self.ticket_secret:  # compose passes an empty string when the variable is unset
+            self.ticket_secret = secrets.token_hex(32)
         if self.env == "development":
             return self
         if self.admin_auth_token == "dev-admin-token" or len(self.admin_auth_token) < 16:
@@ -101,5 +107,6 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     settings = Settings()
+    settings.sandbox_base_dir = settings.sandbox_base_dir.resolve()
     settings.sandbox_base_dir.mkdir(parents=True, exist_ok=True)
     return settings

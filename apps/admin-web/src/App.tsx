@@ -404,10 +404,15 @@ function ScreenshotPreview({
 
 export function App() {
   // Saved state (used for API calls)
-  const [connection, setConnection] = useState<ApiConnection>(() => ({
-    baseUrl: localStorage.getItem(API_URL_KEY) || DEFAULT_API_URL,
-    token: localStorage.getItem(TOKEN_KEY) || "",
-  }));
+  // The admin token stays in memory only: session pages are proxied from runtime containers on this same
+  // origin, so anything in localStorage would be readable by a compromised sandbox.
+  const [connection, setConnection] = useState<ApiConnection>(() => {
+    localStorage.removeItem(TOKEN_KEY); // drop tokens persisted by older builds
+    return {
+      baseUrl: localStorage.getItem(API_URL_KEY) || DEFAULT_API_URL,
+      token: "",
+    };
+  });
   const { token } = connection;
 
   // Form input state (separate from saved state)
@@ -486,7 +491,6 @@ export function App() {
   async function handleLogin(event: FormEvent) {
     event.preventDefault();
     const baseUrl = inputApiUrl.trim().replace(/\/+$/, "");
-    localStorage.setItem(TOKEN_KEY, inputToken);
     localStorage.setItem(API_URL_KEY, baseUrl);
     setConnection({ baseUrl, token: inputToken });
   }
@@ -605,7 +609,6 @@ export function App() {
   }
 
   function logout() {
-    localStorage.removeItem(TOKEN_KEY);
     setConnection({ ...connection, token: "" });
     setInputToken("");
     setSelectedId(null);

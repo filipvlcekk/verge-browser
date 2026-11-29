@@ -7,13 +7,13 @@ from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
+from urllib.parse import urlsplit
 
 import websockets
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
-from app.auth.tickets import issue_ticket, verify_ticket
-from app.config import get_settings
+from app.auth.tickets import effective_ttl_sec, issue_ticket, verify_ticket
 from app.deps import get_base_url, get_current_subject, require_sandbox
 from app.models.sandbox import SandboxKind
 from app.schemas.common import ApiEnvelope, ok
@@ -25,6 +25,7 @@ _sessions: dict[str, dict[str, str | datetime | None]] = {}
 _sessions_lock = Lock()
 logger = logging.getLogger(__name__)
 _vnc_session_page = Path(__file__).resolve().parent.parent / "static" / "vnc_session.html"
+_MAX_SESSIONS_PER_SANDBOX = 32
 
 
 def _canonical_sandbox_id(sandbox, fallback: str) -> str:
@@ -42,11 +43,20 @@ def _prune_sessions(now: datetime | None = None) -> None:
         _sessions.pop(session_id, None)
 
 
+def drop_sandbox_sessions(sandbox_id: str) -> None:
+    with _sessions_lock:
+        for session_id in [key for key, payload in _sessions.items() if payload["sandbox_id"] == sandbox_id]:
+            _sessions.pop(session_id, None)
+
+
 def _create_session(sandbox_id: str, *, ttl_sec: int | None) -> str:
     session_id = secrets.token_urlsafe(24)
     expires_at = None if ttl_sec is None else datetime.now(timezone.utc) + timedelta(seconds=ttl_sec)
     with _sessions_lock:
         _prune_sessions()
+        same_sandbox = [key for key, payload in _sessions.items() if payload["sandbox_id"] == sandbox_id]
+        for stale in same_sandbox[: max(0, len(same_sandbox) - _MAX_SESSIONS_PER_SANDBOX + 1)]:
+            _sessions.pop(stale, None)  # dicts keep insertion order, so these are the oldest
         _sessions[session_id] = {
             "sandbox_id": sandbox_id,
             "expires_at": expires_at,
@@ -70,6 +80,12 @@ def _validate_session(session_id: str | None, sandbox_id: str) -> None:
         _prune_sessions()
 
 
+def _cross_origin(websocket: WebSocket) -> bool:
+    """Browsers always send Origin on websocket upgrades; reject pages from another origin riding the session cookie."""
+    origin = websocket.headers.get("origin")
+    return origin is not None and urlsplit(origin).netloc != websocket.headers.get("host")
+
+
 @router.post("/apply", response_model=ApiEnvelope[CreateSessionTicketResponse], dependencies=[Depends(get_current_subject)])
 async def create_session_ticket(
     request_context: Request,
@@ -78,7 +94,6 @@ async def create_session_ticket(
     subject: str = Depends(get_current_subject),
     sandbox=Depends(require_sandbox),
 ) -> ApiEnvelope[CreateSessionTicketResponse]:
-    settings = get_settings()
     ticket_request = request or CreateSessionTicketRequest()
     canonical_id = _canonical_sandbox_id(sandbox, sandbox_id)
     try:
@@ -92,10 +107,7 @@ async def create_session_ticket(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    expires_at = None
-    if ticket_request.mode != "permanent":
-        ttl_sec = ticket_request.ttl_sec or settings.ticket_ttl_sec
-        expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl_sec)
+    ttl_sec = effective_ttl_sec(ticket_request.mode, ticket_request.ttl_sec)
     return ok(
         CreateSessionTicketResponse(
             ticket=ticket,
@@ -105,8 +117,8 @@ async def create_session_ticket(
                 ticket=ticket,
             ),
             mode=ticket_request.mode,
-            ttl_sec=None if ticket_request.mode == "permanent" else (ticket_request.ttl_sec or settings.ticket_ttl_sec),
-            expires_at=expires_at,
+            ttl_sec=ttl_sec,
+            expires_at=datetime.now(timezone.utc) + timedelta(seconds=ttl_sec),
         )
     )
 
@@ -118,12 +130,9 @@ async def session_entry(
     ticket: str = Query(...),
     sandbox=Depends(require_sandbox),
 ) -> Response:
-    del request
     canonical_id = _canonical_sandbox_id(sandbox, sandbox_id)
     ticket_payload = verify_ticket(ticket, sandbox_id=canonical_id, ticket_type="session", scope="connect", consume=True)
-    session_ttl_sec = None if ticket_payload.get("mode") == "permanent" else ticket_payload.get("exp")
-    if session_ttl_sec is not None:
-        session_ttl_sec = max(1, int(session_ttl_sec - datetime.now(timezone.utc).timestamp()))
+    session_ttl_sec = max(1, int(ticket_payload["exp"] - datetime.now(timezone.utc).timestamp()))
     session_id = _create_session(canonical_id, ttl_sec=session_ttl_sec)
     if sandbox.kind == SandboxKind.XPRA:
         response = await session_service.proxy_http(sandbox)
@@ -136,7 +145,8 @@ async def session_entry(
         session_id,
         httponly=True,
         max_age=session_ttl_sec,
-        samesite="lax",
+        samesite="lax",  # Strict would drop the cookie when a session link is opened from another site
+        secure=request.url.scheme == "https",
         path=f"/sandbox/{canonical_id}",
     )
     return response
@@ -162,6 +172,9 @@ async def _session_ws_proxy(websocket: WebSocket, sandbox_id: str) -> None:
     canonical_id = _canonical_sandbox_id(sandbox, sandbox_id)
     if sandbox.kind != SandboxKind.XPRA:
         await websocket.close(code=4404, reason="session websocket unavailable for sandbox kind")
+        return
+    if _cross_origin(websocket):
+        await websocket.close(code=4403, reason="cross-origin session websocket")
         return
     try:
         _validate_session(websocket.cookies.get("sandbox_session"), canonical_id)
@@ -244,6 +257,9 @@ async def session_websockify_proxy(websocket: WebSocket, sandbox_id: str) -> Non
     canonical_id = _canonical_sandbox_id(sandbox, sandbox_id)
     if sandbox.kind != SandboxKind.XVFB_VNC:
         await websocket.close(code=4404, reason="websockify unavailable for sandbox kind")
+        return
+    if _cross_origin(websocket):
+        await websocket.close(code=4403, reason="cross-origin session websocket")
         return
     try:
         _validate_session(websocket.cookies.get("sandbox_session"), canonical_id)

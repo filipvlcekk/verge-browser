@@ -44,7 +44,7 @@ docker build -f docker/runtime-xpra.Dockerfile -t verge-browser-runtime-xpra:lat
 Keep this development server private. `--host 0.0.0.0` listens on all host interfaces.
 
 ```bash
-uvicorn app.main:app --app-dir apps/api-server --host 0.0.0.0 --port 8000 --reload
+VERGE_ENV=development uvicorn app.main:app --app-dir apps/api-server --host 0.0.0.0 --port 8000 --reload
 ```
 
 API: [http://127.0.0.1:8000](http://127.0.0.1:8000).

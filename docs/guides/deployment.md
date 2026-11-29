@@ -21,18 +21,19 @@ Run all commands below from the repository root.
 
 Use these commands for trusted local development only.
 Do not expose this development example on a public VPS.
-It publishes port 8000 on all host interfaces and uses development secrets.
+It publishes port 8000 on the loopback interface and uses development secrets.
 Run from the repository root.
 
 ```bash
 export PROJECT_ROOT="$PWD"
+export VERGE_ENV=development VERGE_ADMIN_AUTH_TOKEN=dev-admin-token
 docker compose -f deployments/docker-compose.yml build api runtime-xvfb runtime-xpra
 docker compose -f deployments/docker-compose.yml up api
 ```
 
 Open the [admin console](http://127.0.0.1:8000/admin).
 
-For local development, sign in with the default admin token `dev-admin-token` unless you override `VERGE_ADMIN_AUTH_TOKEN`.
+For local development, sign in with `dev-admin-token`. The API refuses to start with that token unless `VERGE_ENV=development` is set.
 
 For a server deployment, use the [private Linux deployment guide](../../docs/guides/headless-linux.md).
 
