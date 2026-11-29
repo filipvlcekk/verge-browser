@@ -1,5 +1,7 @@
+import mimetypes
+
 from fastapi import APIRouter, Depends, File, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import StreamingResponse
 
 from app.deps import get_current_subject, require_sandbox
 from app.schemas.common import ApiEnvelope, ok
@@ -32,9 +34,17 @@ async def upload_file(upload: UploadFile = File(...), sandbox=Depends(require_sa
 
 
 @router.get("/download")
-async def download_file(path: str = Query(...), sandbox=Depends(require_sandbox)) -> FileResponse:
-    target = file_service.resolve_file(sandbox, path)
-    return FileResponse(target)
+async def download_file(path: str = Query(...), sandbox=Depends(require_sandbox)) -> StreamingResponse:
+    # Stream the fd opened under the workspace checks instead of reopening the path (TOCTOU).
+    fh, name, size = file_service.open_file(sandbox, path)
+
+    def chunks():
+        with fh:
+            while chunk := fh.read(1024 * 1024):
+                yield chunk
+
+    media_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    return StreamingResponse(chunks(), media_type=media_type, headers={"content-length": str(size)})
 
 
 @router.delete("", response_model=ApiEnvelope[dict[str, bool]])
